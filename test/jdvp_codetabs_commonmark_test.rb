@@ -160,4 +160,39 @@ class JdvpCodeTabsCommonMarkTest < Minitest::Test
     assert_includes html, "line1\nline2"
     refute_includes html, JdvpCodeTabs::HIGHLIGHT_NEWLINE_PLACEHOLDER
   end
+
+  def test_escapes_tab_labels_and_sanitizes_language_class
+    md = <<~MD
+      ```c++ C++ <template> & friends
+      int main() {}
+      ```
+    MD
+
+    html = converter.convert(md)
+
+    assert_includes html, ">C++ &lt;template&gt; &amp; friends</a>"
+    assert_includes html, "code_switcher_c--"
+    refute_includes html, "code_switcher_c++"
+  end
+
+  def test_enforces_unsafe_render_option_for_transformed_blocks
+    cfg = {
+      "commonmark" => {
+        "render" => { "unsafe" => false, "escape" => true }
+      }
+    }
+    md = <<~MD
+      # Title
+
+      ```ruby
+      puts 1
+      ```
+    MD
+
+    html = converter(cfg).convert(md)
+
+    assert_includes html, '<h1 id="title">Title</h1>'
+    assert_includes html, "code_switcher_container_parent"
+    refute_includes html, "raw HTML omitted"
+  end
 end

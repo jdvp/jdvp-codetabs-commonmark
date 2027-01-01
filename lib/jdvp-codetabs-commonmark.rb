@@ -59,6 +59,15 @@ module JdvpCodeTabs
         end
       end
 
+      if render_opts[:unsafe] == false
+        Jekyll.logger.warn "CommonMark:", "render.unsafe=false is not supported because transformed headings and code blocks require raw HTML; forcing unsafe=true"
+      end
+      if render_opts[:escape] == true
+        Jekyll.logger.warn "CommonMark:", "render.escape=true is not supported because transformed headings and code blocks require raw HTML; forcing escape=false"
+      end
+      render_opts[:unsafe] = true
+      render_opts[:escape] = false
+
       {
         parse: parse_opts,
         render: render_opts,
@@ -269,7 +278,7 @@ module JdvpCodeTabs
 
       buffer << "<ul class=\"code-tab-container #{uuid}\">"
       group.each_with_index do |tab_node, tab_number|
-        label = code_language_label(tab_node)
+        label = CGI.escapeHTML(code_language_label(tab_node))
         active_tab_class = tab_number.zero? ? "active-tab" : ""
         code_lang_class = code_language_switcher_class(tab_node)
 
@@ -304,7 +313,10 @@ module JdvpCodeTabs
 
     def code_language_switcher_class(node)
       lang = code_language(node)
-      lang == "unknown" ? "" : "code_switcher_#{lang.downcase}"
+      return "" if lang == "unknown"
+
+      sanitized = lang.downcase.gsub(/[^a-z0-9_-]/, "-")
+      "code_switcher_#{sanitized}"
     end
 
     def copy_action_enabled?(node)
