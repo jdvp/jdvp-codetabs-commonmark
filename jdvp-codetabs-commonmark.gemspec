@@ -22,5 +22,5 @@ Gem::Specification.new do |spec|
   spec.add_runtime_dependency "rouge", ">= 3.0", "< 6.0"
 
   spec.add_development_dependency "jekyll", ">= 4.2", "< 5.0"
-  spec.add_development_dependency "minitest", "~> 5.0"
+  spec.add_development_dependency "minitest", "~> 6.1"
 end
