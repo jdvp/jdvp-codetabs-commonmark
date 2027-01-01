@@ -1,187 +1,400 @@
+# frozen_string_literal: true
+
+require "cgi"
 require "commonmarker"
-require "jekyll-commonmark-ghpages"
+require "fileutils"
 require "jekyll"
+require "rouge"
 require "securerandom"
 
-class CodeTabsCustomerRenderer < JekyllCommonMarkCustomRenderer
-  @added_copy_snackbar = false
+# Heading ID generation, Rouge code block formatting, and Liquid HighlightBlock
+# integration are adapted from github/jekyll-commonmark-ghpages (MIT License).
+module JdvpCodeTabs
+  HIGHLIGHT_NEWLINE_PLACEHOLDER = "<br data-jekyll-commonmark-ghpages>"
 
-  def code_block(node)
-    #Determine what objects this code block is surrounded by.
-    previous_node_type = node&.previous&.type&.to_s
-    next_node_type = node&.next&.type&.to_s
+  module OptionsBuilder
+    module_function
 
-    #If this item has neighboring code blocks or a custom tab header, it should show tabs
-    using_custom_label = (split_lanugage_fence_info(node)&.size || 0) > 1
-    is_header_item = previous_node_type != "code_block" && (next_node_type == "code_block" || using_custom_label)
-    is_alone = previous_node_type != "code_block" && next_node_type != "code_block" && !using_custom_label
+    def build(config)
+      cm_config = config.is_a?(Hash) ? (config["commonmark"] || {}) : {}
 
-    #Get a unique ID per code block in order to allow code copying
-    individual_code_block_id = SecureRandom.uuid
+      parse_opts = {}
+      render_opts = { unsafe: true }
+      extension_opts = {}
 
-    if (is_copy_action_enabled(node))
-      if (!@added_copy_snackbar)
-        out("<div id=\"code_copied_snackbar\">Copied!</div>")
-        @added_copy_snackbar = true
+      valid_parse = Commonmarker::Config::OPTIONS[:parse].keys
+      valid_render = Commonmarker::Config::OPTIONS[:render].keys
+      valid_extension = Commonmarker::Config::OPTIONS[:extension].keys
+
+      # Support native commonmarker 3.x nested hash options if provided
+      merge_hash_options(cm_config["parse"], parse_opts, valid_parse, "parse option")
+      merge_hash_options(cm_config["render"], render_opts, valid_render, "render option")
+      merge_hash_options(cm_config["extension"], extension_opts, valid_extension, "extension")
+
+      # Support legacy jekyll-commonmark array format:
+      #   commonmark:
+      #     options: ["SMART", "UNSAFE", "HARDBREAKS", "FOOTNOTES", ...]
+      #     extensions: ["table", "strikethrough", ...]
+      Array(cm_config["options"]).each do |opt|
+        sym = opt.to_s.downcase.to_sym
+        next if sym == :default
+
+        if valid_parse.include?(sym)
+          parse_opts[sym] = true
+        elsif valid_render.include?(sym)
+          render_opts[sym] = true
+        elsif valid_extension.include?(sym)
+          extension_opts[sym] = true
+        else
+          Jekyll.logger.warn "CommonMark:", "#{opt} is not a valid option"
+        end
+      end
+
+      Array(cm_config["extensions"]).each do |ext|
+        sym = ext.to_s.downcase.to_sym
+        if valid_extension.include?(sym)
+          extension_opts[sym] = true
+        else
+          Jekyll.logger.warn "CommonMark:", "#{ext} is not a valid extension"
+        end
+      end
+
+      {
+        parse: parse_opts,
+        render: render_opts,
+        extension: extension_opts
+      }
+    end
+
+    def merge_hash_options(raw_hash, target, valid_keys, label)
+      return unless raw_hash.is_a?(Hash)
+
+      raw_hash.each do |key, value|
+        sym = key.to_s.downcase.to_sym
+        if valid_keys.include?(sym)
+          target[sym] = value
+        else
+          Jekyll.logger.warn "CommonMark:", "#{key} is not a valid #{label}"
+        end
+      end
+    end
+  end
+
+  class BaseTransformer
+    PLUGINS = { syntax_highlighter: nil }.freeze
+
+    def initialize(cm_options)
+      @cm_options = cm_options
+      @cm_renderer = Commonmarker.new(options: @cm_options, plugins: PLUGINS)
+      @used_ids = {}
+    end
+
+    def convert(content)
+      doc = @cm_renderer.parse(content.to_s.encode(Encoding::UTF_8))
+      transform_headings(doc)
+      transform_code_blocks(doc)
+      html = @cm_renderer.to_html(doc)
+      html.gsub(HIGHLIGHT_NEWLINE_PLACEHOLDER, "\n")
+    end
+
+    protected
+
+    def transform_headings(doc)
+      headings = []
+      doc.walk do |node|
+        headings << node if node.type == :heading
+      end
+
+      headings.each do |node|
+        level = node.header_level
+        rendered = @cm_renderer.to_html(node)
+        inner_html = rendered.sub(/\A<h#{level}[^>]*>/, "").sub(%r{</h#{level}>\s*\z}, "")
+        id = generate_id(inner_html)
+        replace_with_html_block(node, "<h#{level} id=\"#{id}\">#{inner_html}</h#{level}>\n")
       end
     end
 
-    #Create a header if necessary and then creates the wrapper for each item
-    #This allows tabs to be selected individaully
-    if (is_header_item)
-      create_tabbed_code_header(node)
-      out("<li class=\"code_switcher_container_parent active-tab #{get_code_language_switcher_class(node)} #{individual_code_block_id}\">")
-    elsif (!is_alone) 
-      out("<li class=\"code_switcher_container_parent #{get_code_language_switcher_class(node)} #{individual_code_block_id}\">")
-    else 
-      out("<div class=\"code_switcher_container_parent #{individual_code_block_id}\">")
+    def transform_code_blocks(doc)
+      code_blocks = []
+      doc.walk do |node|
+        code_blocks << node if node.type == :code_block
+      end
+
+      code_blocks.each do |node|
+        replace_with_html_block(node, render_code_block_html(node))
+      end
     end
 
-    #Add the action buttons for this code block
-    #Changing theme button is added to all code blocks, but the copy button is configurable.
-    out("<div class=\"code_switcher_code_action_container\">")
-    if (is_copy_action_enabled(node))
-      out("<button class=\"code_switcher_copy_button\" title=\"Copy\" onclick=\"copyText(\'#{individual_code_block_id}\', \'#{get_code_copy_Lines(node)}\')\"></button>")
-    end
-    out("<button class=\"code_switcher_theme_button\" onclick=\"updateTheme(true)\"></button>")
-    out("</div>")
+    def render_code_block_html(node)
+      fence = node.fence_info
+      lang = fence && !fence.empty? ? fence.split(/[\s,]/)[0] : nil
+      content = node.string_content
 
-    #Generate the actual code block from markdown using the super class
-    super(node)
-
-    #Close this code block's container
-    if (!is_alone) 
-      out("</li>")
-    else
-      out("</div>")
+      if lang && (lexer = ::Rouge::Lexer.find_fancy(lang, content))
+        highlighted = ::Rouge::Formatters::HTMLLegacy.new(css_class: "highlight").format(lexer.lex(content))
+        "<div class=\"language-#{CGI.escapeHTML(lang)} highlighter-rouge\">#{highlighted}</div>\n"
+      else
+        render_plain_code_block(lang, content)
+      end
     end
 
-    #Closee the entire tab container if this is the last code block in a tabbed container
-    if (next_node_type != "code_block" && !is_alone)
-      out("</ul>")
+    def render_plain_code_block(lang, content)
+      escaped_content = CGI.escapeHTML(content)
+      if @cm_options.dig(:render, :github_pre_lang)
+        lang_attr = lang ? " lang=\"#{CGI.escapeHTML(lang)}\"" : ""
+        "<pre#{lang_attr}><code>#{escaped_content}</code></pre>\n"
+      else
+        class_attr = lang ? " class=\"language-#{CGI.escapeHTML(lang)}\"" : ""
+        "<pre><code#{class_attr}>#{escaped_content}</code></pre>\n"
+      end
+    end
+
+    def replace_with_html_block(node, html)
+      html_node = Commonmarker::Node.new(:html_block)
+      html_node.literal = html.end_with?("\n") ? html : "#{html}\n"
+      node.replace(html_node)
+    end
+
+    private
+
+    def generate_id(str)
+      plain = str.gsub(/<[^>]+>/, "")
+      gen_id = basic_generate_id(plain)
+      gen_id = "section" if gen_id.empty?
+
+      if @used_ids.key?(gen_id)
+        @used_ids[gen_id] += 1
+        "#{gen_id}-#{@used_ids[gen_id]}"
+      else
+        @used_ids[gen_id] = 0
+        gen_id
+      end
+    end
+
+    def basic_generate_id(str)
+      gen_id = str.gsub(/^[^a-zA-Z]+/, "")
+      gen_id.tr!("^a-zA-Z0-9 -", "")
+      gen_id.tr!(" ", "-")
+      gen_id.downcase!
+      gen_id
     end
   end
 
-  #Splits the code fence into the language and extra info
-  #Removes the codeCopyEnabled item which is just a flag used to enable showing a copy action button
-  def split_lanugage_fence_info(node)
-    node&.fence_info&.sub(/ codeCopyEnabled=?"?([\ \-\,0-9]*)"?/, "")&.split(/[\s,]/, 2)
-  end
-
-  #Gets the language used in the code fence (the part typically immediately after a triple backtick in markdown)
-  def get_code_language(node)
-    split_lanugage_fence_info(node)&.first || "unknown"
-  end
-
-  #Gets the label shown to the user. This is the rest of code fence after the first space
-  def get_code_language_label(node)
-    split_lanugage_fence_info(node)&.last || "Code"
-  end
-
-  #Gets language class name used for the code switcher. This allows selection of the same language across
-  #multiple code tab items.
-  def get_code_language_switcher_class(node)
-    lang = get_code_language(node)
-    lang == "unknown" ? "" : "code_switcher_#{lang&.downcase}"
-  end
-
-  #Determines whether the copy action should be shown for a given code block based on info in the code fence info
-  def is_copy_action_enabled(node)
-    node&.fence_info&.include?("codeCopyEnabled") || false
-  end
-
-  def get_code_copy_Lines(node)
-    node&.fence_info[/ codeCopyEnabled=?"?([\ \-\,0-9]*)"?/, 1] || ""
-  end
-
-  #Creates the tab header portion of the code switcher
-  def create_tabbed_code_header(node)
-    uuid = SecureRandom.uuid
-
-    out("<ul class=\"code-tab-container #{uuid}\">")
-    
-    tab_number = 0
-    tab_node = node
-    while tab_node&.type&.to_s == 'code_block'
-      label = get_code_language_label(tab_node)
-
-      active_tab_class = (tab_number == 0) ? "active-tab" : ""
-      code_lang_class = get_code_language_switcher_class(tab_node)
-      out("<li class=\"#{active_tab_class} #{code_lang_class}\">")
-      out("<a onclick=\"selectTab('#{code_lang_class}', '#{uuid}', #{tab_number})\">#{label}</a>")
-      out("</li>")
-
-      tab_node = tab_node&.next
-      tab_number = tab_number + 1
+  class CodeTabsTransformer < BaseTransformer
+    def initialize(cm_options)
+      super
+      @added_copy_snackbar = false
     end
 
-    out("</ul>")
+    protected
 
-    out("<ul class=\"code-tab-switcher #{uuid}\">")
+    def transform_code_blocks(doc)
+      # Collect only the first node of each contiguous run of sibling code blocks
+      groups = []
+      doc.walk do |node|
+        next unless node.type == :code_block
+        next if node.previous_sibling&.type == :code_block
+
+        group = [node]
+        cursor = node.next_sibling
+        while cursor&.type == :code_block
+          group << cursor
+          cursor = cursor.next_sibling
+        end
+        groups << group
+      end
+
+      groups.each do |group|
+        html = render_code_block_group(group)
+        first_node = group.first
+        group[1..].each(&:delete)
+        replace_with_html_block(first_node, html)
+      end
+    end
+
+    private
+
+    def render_code_block_group(group)
+      buffer = +""
+
+      if group.size == 1 && !using_custom_label?(group.first)
+        node = group.first
+        individual_code_block_id = SecureRandom.uuid
+        append_snackbar_if_needed(buffer, node)
+
+        buffer << "<div class=\"code_switcher_container_parent #{individual_code_block_id}\">"
+        append_action_buttons(buffer, node, individual_code_block_id)
+        buffer << render_code_block_html(node)
+        buffer << "</div>\n"
+      else
+        append_snackbar_if_needed(buffer, group.find { |n| copy_action_enabled?(n) })
+        append_tabbed_code_header(buffer, group)
+
+        group.each_with_index do |node, index|
+          individual_code_block_id = SecureRandom.uuid
+          active_class = index.zero? ? " active-tab" : ""
+          lang_class = code_language_switcher_class(node)
+
+          buffer << "<li class=\"code_switcher_container_parent#{active_class} #{lang_class} #{individual_code_block_id}\">"
+          append_action_buttons(buffer, node, individual_code_block_id)
+          buffer << render_code_block_html(node)
+          buffer << "</li>"
+        end
+
+        buffer << "</ul>\n"
+      end
+
+      buffer
+    end
+
+    def append_snackbar_if_needed(buffer, node)
+      return unless node && copy_action_enabled?(node)
+      return if @added_copy_snackbar
+
+      buffer << "<div id=\"code_copied_snackbar\">Copied!</div>"
+      @added_copy_snackbar = true
+    end
+
+    def append_action_buttons(buffer, node, block_id)
+      buffer << "<div class=\"code_switcher_code_action_container\">"
+      if copy_action_enabled?(node)
+        buffer << "<button class=\"code_switcher_copy_button\" title=\"Copy\" onclick=\"copyText('#{block_id}', '#{code_copy_lines(node)}')\"></button>"
+      end
+      buffer << "<button class=\"code_switcher_theme_button\" onclick=\"updateTheme(true)\"></button>"
+      buffer << "</div>"
+    end
+
+    def append_tabbed_code_header(buffer, group)
+      uuid = SecureRandom.uuid
+
+      buffer << "<ul class=\"code-tab-container #{uuid}\">"
+      group.each_with_index do |tab_node, tab_number|
+        label = code_language_label(tab_node)
+        active_tab_class = tab_number.zero? ? "active-tab" : ""
+        code_lang_class = code_language_switcher_class(tab_node)
+
+        buffer << "<li class=\"#{active_tab_class} #{code_lang_class}\">"
+        buffer << "<a onclick=\"selectTab('#{code_lang_class}', '#{uuid}', #{tab_number})\">#{label}</a>"
+        buffer << "</li>"
+      end
+      buffer << "</ul>"
+      buffer << "<ul class=\"code-tab-switcher #{uuid}\">"
+    end
+
+    # Splits the code fence into the language and extra info.
+    # Removes codeCopyEnabled which is just a flag to enable the copy action button.
+    def split_language_fence_info(node)
+      fence = node&.fence_info
+      return [] if fence.nil? || fence.empty?
+
+      fence.sub(/ codeCopyEnabled=?"?([\ \-\,0-9]*)"?/, "").split(/[\s,]/, 2)
+    end
+
+    def using_custom_label?(node)
+      split_language_fence_info(node).size > 1
+    end
+
+    def code_language(node)
+      split_language_fence_info(node).first || "unknown"
+    end
+
+    def code_language_label(node)
+      split_language_fence_info(node).last || "Code"
+    end
+
+    def code_language_switcher_class(node)
+      lang = code_language(node)
+      lang == "unknown" ? "" : "code_switcher_#{lang.downcase}"
+    end
+
+    def copy_action_enabled?(node)
+      node&.fence_info&.include?("codeCopyEnabled") || false
+    end
+
+    def code_copy_lines(node)
+      fence = node&.fence_info
+      return "" unless fence
+
+      fence[/ codeCopyEnabled=?"?([\ \-\,0-9]*)"?/, 1] || ""
+    end
   end
 end
 
 class Jekyll::Converters::Markdown
-  # A Markdown renderer which uses CodeTabsCustomerRenderer to output the
-  # final document. The CodeTabsCustomerRenderer renderer mainly uses the
-  # parent render but updates code blocks to allow for tabbing behavior
+  class CommonMarkGhPages
+    def initialize(config)
+      @cm_options = ::JdvpCodeTabs::OptionsBuilder.build(config)
+    end
+
+    def convert(content)
+      ::JdvpCodeTabs::BaseTransformer.new(@cm_options).convert(content)
+    end
+  end
+
   class JdvpCodeTabsCommonMark < CommonMarkGhPages
     def convert(content)
-      doc = CommonMarker.render_doc(content, @parse_options, @extensions)
-      html = CodeTabsCustomerRenderer.new(
-        :options => @render_options,
-        :extensions => @extensions
-      ).render(doc)
-      html.gsub(/<br data-jekyll-commonmark-ghpages>/, "\n")
+      ::JdvpCodeTabs::CodeTabsTransformer.new(@cm_options).convert(content)
+    end
+  end
+end
+
+if defined?(Jekyll::Tags::HighlightBlock) && !Jekyll::Tags::HighlightBlock.method_defined?(:render_rouge_without_ghpages_hack)
+  class Jekyll::Tags::HighlightBlock
+    alias render_rouge_without_ghpages_hack render_rouge
+    alias render_without_ghpages_hack render
+
+    def render(context)
+      @render_ghpages_hack_context = context
+      render_without_ghpages_hack(context)
+    end
+
+    def render_rouge(context)
+      rendered = render_rouge_without_ghpages_hack(context)
+
+      processor = @render_ghpages_hack_context
+        .registers[:site]
+        .find_converter_instance(Jekyll::Converters::Markdown)
+        .get_processor
+
+      if processor.is_a?(Jekyll::Converters::Markdown::CommonMarkGhPages)
+        rendered.gsub!(/\r?\n/, ::JdvpCodeTabs::HIGHLIGHT_NEWLINE_PLACEHOLDER)
+      end
+
+      rendered
     end
   end
 end
 
 def get_resource_string(site)
- return "<link rel=\"stylesheet\" href=\"https://fonts.googleapis.com/css?family=Roboto+Mono\"/>" +
-        "<link rel=\"stylesheet\" href=\"#{site.baseurl}/assets/codeblock.css\"/>" +
-        "<script src=\"#{site.baseurl}/assets/codeblock.js\"></script>"
+  "<link rel=\"stylesheet\" href=\"https://fonts.googleapis.com/css?family=Roboto+Mono\"/>" \
+  "<link rel=\"stylesheet\" href=\"#{site.baseurl}/assets/codeblock.css\"/>" \
+  "<script src=\"#{site.baseurl}/assets/codeblock.js\"></script>"
 end
 
 def add_resource_links_in_html_head(site)
-  site_directory = "#{site.in_dest_dir("/")}"
+  site_directory = site.in_dest_dir("/")
 
-  # For every html file in the generated site 
   Dir.glob("**/*.html", base: site_directory).each do |file_name|
-    file_plus_path = "#{site_directory}#{file_name}"
+    file_plus_path = File.join(site_directory, file_name)
 
-    # Check if the file contains a code switcher and skip it if it does not
-    if (!File.foreach(file_plus_path).grep(/code_switcher_container_parent/).any?)
-      next
-    end
+    next unless File.foreach(file_plus_path).grep(/code_switcher_container_parent/).any?
 
-    # If the file has a code switcher and a head element, add the resource links to the end of the head element
-    if (File.foreach(file_plus_path).grep(/<\/head>/).any?)
-      File.write(file_plus_path, File.open(file_plus_path, &:read).sub("</head>","#{get_resource_string(site)}</head>"))
-    # Otherwise if it has a html element add a head element with the resource links
-    elsif (File.foreach(file_plus_path).grep(/<\/html>/).any?)
-      File.write(file_plus_path, File.open(file_plus_path, &:read).sub(/(<html.*>)/,"#{$1}<head>#{get_resource_string(site)}</head>"))
+    if File.foreach(file_plus_path).grep(%r{</head>}).any?
+      File.write(file_plus_path, File.read(file_plus_path).sub("</head>", "#{get_resource_string(site)}</head>"))
+    elsif File.foreach(file_plus_path).grep(%r{</html>}).any?
+      File.write(file_plus_path, File.read(file_plus_path).sub(/(<html[^>]*>)/) { |match| "#{match}<head>#{get_resource_string(site)}</head>" })
     end
   end
 end
 
-#After the site is written, the necessary files this plugin's generateed code needs are also written
 Jekyll::Hooks.register :site, :post_write do |site|
-  #Copy CSS required for code tabs
-  css = File.expand_path("../../assets/codeblock.css", __FILE__)
-  FileUtils.mkdir_p("#{site.in_dest_dir("assets/")}")
-  FileUtils.cp(css, "#{site.in_dest_dir("assets/codeblock.css")}")
+  assets_dir = site.in_dest_dir("assets/")
+  FileUtils.mkdir_p(assets_dir)
 
-  #Copy required javascript
-  js = File.expand_path("../../assets/codeblock.js", __FILE__)
-  FileUtils.cp(js, "#{site.in_dest_dir("assets/codeblock.js")}")
+  %w[codeblock.css codeblock.js icon_copy.svg icon_theme.svg].each do |asset_name|
+    src = File.expand_path("../../assets/#{asset_name}", __FILE__)
+    FileUtils.cp(src, File.join(assets_dir, asset_name))
+  end
 
-  #Copy icons for copy and theme actions
-  copy_icon = File.expand_path("../../assets/icon_copy.svg", __FILE__)
-  FileUtils.cp(copy_icon, "#{site.in_dest_dir("assets/icon_copy.svg")}")
-  theme_icon = File.expand_path("../../assets/icon_theme.svg", __FILE__)
-  FileUtils.cp(theme_icon, "#{site.in_dest_dir("assets/icon_theme.svg")}")
-
-  #Add CSS & JS references to files that use code tabs
   add_resource_links_in_html_head(site)
 end
